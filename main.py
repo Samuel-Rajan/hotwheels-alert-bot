@@ -1,269 +1,287 @@
+"""
+Hot Wheels alert bot: watches FirstCry and messages you on Telegram when
+  * a car appears that was never seen before  (NEW DROP), or
+  * a car that was out of stock is in stock again  (BACK IN STOCK).
+It does nothing else: no cart, no login.
+
+It runs as ONE long-lived watcher that scans again and again (instead of starting a new job per check):
+  MAX_RUNTIME_MIN=325   -> stops by itself after 5h25 (GitHub jobs are capped at 6h; the next trigger starts a new one)
+  MAX_RUNTIME_MIN=0     -> runs forever (use this on a server / in Docker)
+"""
 import os
 import io
 import asyncio
 import html
 import logging
+import signal
 import threading
 import time
+from types import SimpleNamespace
 
 from telegram import Bot
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter
 
-from scraper import fetch_all_stores, launch_browser
-from cart import Verifier, CartSession, CART_ATTEMPTS
-from db import (init_db, is_first_run, mark_seeded, check_item, mark_missing, mark_out, forget)
+from scraper import fetch_all_stores, launch_browser, fc_reset
+from verify import VerifierPool
+from db import init_db, is_first_run, mark_seeded, check_item, mark_alerted, mark_missing, mark_out, forget
+from persist import persist_db, fingerprint
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-MAX_VERIFY = 12          # candidates verified/alerted per run (extras are retried next run)
-GATE_MAX = 12            # candidates per run that get the My Shortlist deliverability check before alerting
-GATE_BUDGET = 60         # seconds allowed per deliverability check
-MAX_CART_ITEMS = 12      # items per run that get the add-to-cart treatment
-RUN_BUDGET = 330         # seconds after which no new gate/cart job is started
-CART_ITEM_BUDGET = 100   # seconds allowed per item for the wishlist -> cart retries
-HARD_STOP = 500          # never run browser work past this many seconds into the run
-WATCHDOG = 585           # the process is force-exited after this many seconds, whatever happens
+
+def _num(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+MAX_RUNTIME_MIN = _num("MAX_RUNTIME_MIN", 0)          # 0 = run forever
+PAUSE_SECONDS = _num("SCAN_PAUSE_SECONDS", 8)         # rest between the end of one scan and the start of the next
+SCAN_TIMEOUT = _num("SCAN_TIMEOUT_SECONDS", 150)      # a scan that takes longer than this is abandoned
+PERSIST_EVERY_MIN = _num("PERSIST_EVERY_MIN", 20)     # how often the database is saved to the repo (GitHub only)
+HEARTBEAT_HOURS = _num("HEARTBEAT_HOURS", 0)          # >0: send "still watching" every N hours
+TEST_COUNT = int(_num("TEST_COUNT", 0))               # >0: send N sample alerts once and exit (database untouched)
+VERIFY = os.getenv("VERIFY", "1") != "0"              # double-check each car on its product page before alerting
+MAX_CANDIDATES = 30                                   # alerts per scan; any extra cars are handled by the next scan
+NOTIFY_START = os.getenv("NOTIFY_START") == "1"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
+HEADINGS = {
+    "new": "🆕 <b>NEW HOT WHEELS DROP!</b>",
+    "restock": "🔁 <b>BACK IN STOCK!</b>",
+    "test": "🧪 <b>TEST ALERT</b> (sample only)",
+}
 
-def _int_env(name: str) -> int:
+
+# --------------------------------------------------------------------------- telegram
+async def _tg(call, **kw):
+    """Call a Telegram method; wait and retry once if Telegram says 'slow down'."""
     try:
-        return int(os.getenv(name) or 0)
-    except ValueError:
-        return 0
+        return await call(**kw)
+    except RetryAfter as e:
+        await asyncio.sleep(float(e.retry_after) + 1)
+        return await call(**kw)
 
 
 async def send_text(bot: Bot, text: str):
     try:
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode=ParseMode.HTML,
-                               disable_web_page_preview=True)
+        await _tg(bot.send_message, chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode=ParseMode.HTML,
+                  disable_web_page_preview=True)
     except Exception as e:
         logging.error(f"Telegram send failed: {e}")
 
 
-async def send_stock_alert(bot: Bot, item: dict, stock_status: str, gate: dict = None) -> bool:
-    title = html.escape(item.get("title", "Hot Wheels Product"))
-    platform = html.escape(item.get("platform", "Store"))
-    price = html.escape(item.get("price", "Check App"))
+async def send_alert(bot: Bot, item: dict, kind: str, status: str) -> bool:
+    title = html.escape(item.get("title", "Hot Wheels"))
+    price = html.escape(item.get("price", "Check price"))
     link = html.escape(item.get("link", ""), quote=True)
-    check = "✅ Verified on product page" if stock_status == "in" else "⚠️ Listing says in stock (product page not verified)"
-    if gate and gate.get("state") == "ok":
-        pin = f" {html.escape(gate['pincode'])}" if gate.get("pincode") else ""
-        check += f"\n📍 Deliverable to your pincode{pin} ✅"
+    check = "✅ Confirmed on the product page" if status == "in" else "⚠️ Listing says in stock (product page not checked)"
     message = (
-        "🔥 <b>HOT WHEELS STOCK / RESTOCK ALERT!</b> 🔥\n\n"
-        f"🏎️ <b>Product:</b> {title}\n"
-        f"🏬 <b>Store:</b> {platform}\n"
-        f"💰 <b>Price:</b> {price}\n"
+        f"{HEADINGS.get(kind, HEADINGS['new'])}\n\n"
+        f"🏎️ {title}\n"
+        f"🏬 {html.escape(item.get('platform', 'Store'))}   💰 {price}\n"
         f"{check}\n\n"
-        f"🔗 <a href='{link}'><b>Open this car &amp; buy now</b></a>\n"
-        "🛒 Adding it to your cart via Wishlist now…"
+        f"🔗 <a href='{link}'><b>Open this car &amp; buy now</b></a>"
     )
     if item.get("image"):
         try:
-            await bot.send_photo(chat_id=TELEGRAM_CHAT_ID, photo=item["image"], caption=message,
-                                 parse_mode=ParseMode.HTML)
+            await _tg(bot.send_photo, chat_id=TELEGRAM_CHAT_ID, photo=item["image"], caption=message,
+                      parse_mode=ParseMode.HTML)
             return True
         except Exception as e:
             logging.warning(f"Photo send failed, falling back to text: {e}")
     try:
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=message, parse_mode=ParseMode.HTML)
+        await _tg(bot.send_message, chat_id=TELEGRAM_CHAT_ID, text=message, parse_mode=ParseMode.HTML)
         return True
     except Exception as e:
         logging.error(f"Failed to send alert: {e}")
         return False
 
 
-async def send_cart_result(bot: Bot, item: dict, res: dict):
-    title = html.escape(item["title"][:80])
-    link = html.escape(item["link"], quote=True)
-    st = res["status"]
-    pin = f" (pincode {html.escape(res['pincode'])})" if res.get("pincode") else ""
-    acct = f"\n👤 Bot is logged in as: {html.escape(res['account'])}" if res.get("account") else ""
-    if st == "added":
-        proof = " Confirmed from a separate login session." if res.get("persisted") else ""
-        head = f"🛒 <b>In your cart ✅</b> via Wishlist (attempt {res['tries']}/{CART_ATTEMPTS}).{proof}{acct}"
-    elif st == "session_only":
-        back = " I put the car back on your Shortlist." if res.get("restored") else ""
-        head = ("⚠️ <b>Added in the bot's browser, but NOT in your own cart.</b> A fresh session with the same saved "
-                f"login sees an empty cart.{back}{acct}")
-    elif st == "shortlist_only":
-        head = ("📌 <b>On your FirstCry Shortlist</b>: open the app → Shortlist → Add to cart. "
-                f"(The bot's cart is not your cart, so I don't add it there.){acct}")
-    elif st == "sold_out":
-        head = "⚠️ <b>Sold out before I could add it</b>"
-    elif st == "undeliverable":
-        head = f"🚫 <b>Not deliverable to your pincode{pin}</b>: FirstCry won't let you add this car."
-    else:
-        head = (f"❌ <b>Could not confirm it in the cart</b> after {res['tries']} wishlist → cart attempts. "
-                f"Open the link and add it manually.")
-    lines = [head, f"🏎️ {title}", f"🔗 <a href='{link}'>Open product</a>"]
-    if st == "added" and res.get("logged_in") is not True:
-        lines.append("ℹ️ This used a guest session, so it is <b>not</b> in your own FirstCry account cart. "
-                     "Set the FIRSTCRY_STATE_B64 secret (see login_helper.py) to fill your real cart.")
-    if st == "session_only":
-        lines.append("What to check: (1) in your own browser, is the top right of firstcry.com showing the SAME account "
-                     "as above (not 'Login / Register')? (2) If not, log in there with the same method you used in "
-                     "login_helper.py. (3) If it is the same account, re-run login_helper.py and update FIRSTCRY_STATE_B64.")
-    if st == "failed" and res.get("logged_in") is False and "log in" not in (res.get("detail") or ""):
-        lines.append("ℹ️ This ran as a guest, so Wishlist and cart can't be tied to your account. "
-                     "Set FIRSTCRY_STATE_B64 (see login_helper.py).")
-    if st == "failed" and res.get("detail"):
-        lines.append(f"Reason: {html.escape(res['detail'])}")
-    await send_text(bot, "\n".join(lines))
+# --------------------------------------------------------------------------- one scan's worth of work
+async def process(bot: Bot, pool: VerifierPool, items: list, ok_platforms: set, state) -> int:
+    """Compare a scan with what we remember; alert for NEW and BACK-IN-STOCK cars. Returns alerts sent."""
+    seen = {pf: set() for pf in ok_platforms}
+    candidates = []
+    for item in items:
+        platform, prod_id, title = item.get("platform"), item.get("id"), item.get("title")
+        if not platform or not prod_id or not title:
+            continue
+        key = f"{platform}_{prod_id}"
+        item["key"] = key
+        seen.setdefault(platform, set()).add(key)
+        kind = check_item(key, platform, title, item.get("link", ""))
+        if kind and not state.first_run:
+            candidates.append((item, kind))
+    for pf in ok_platforms:
+        mark_missing(pf, seen.get(pf, set()))
+
+    if state.first_run:
+        if items:
+            mark_seeded()
+            state.first_run = False
+            await send_text(bot, f"✅ Hot Wheels alert bot is live. Watching {len(items)} in-stock cars right now. "
+                                 f"You'll get a message for every new drop and every car that comes back in stock.")
+        return 0
+
+    for item, _ in candidates[MAX_CANDIDATES:]:
+        forget(item["key"])                           # picked up as new by the very next scan
+    candidates = candidates[:MAX_CANDIDATES]
+    if not candidates:
+        return 0
+
+    statuses = await pool.verify_many([c[0] for c in candidates]) if VERIFY else ["unknown"] * len(candidates)
+    sent = 0
+    for (item, kind), status in zip(candidates, statuses):
+        key = item["key"]
+        if status in ("out", "undeliverable"):
+            mark_out(key, hold_seconds=60)            # the listing was wrong; look again in a minute, alert if it is real
+            logging.info(f"Skipped {item['title'][:50]}: product page says {status}")
+            continue
+        if await send_alert(bot, item, kind, status):
+            mark_alerted(key)
+            sent += 1
+            logging.info(f"ALERT ({kind}): {item['title'][:60]}")
+        else:
+            forget(key)                               # could not send: try again on the next scan
+        await asyncio.sleep(0.4)
+    return sent
 
 
-async def send_evidence(bot: Bot, item: dict, res: dict):
-    """On a cart failure, send what FirstCry's pages really looked like so the code can be fixed from facts."""
-    ev = res.get("evidence") or {}
-    pid = item["id"]
-    files = [
-        ("probe", f"probe_{pid}.json", "🔧 Debug: what is inside this car's card"),
-        ("card_html", f"card_{pid}.html", None),
-        ("shortlist_probe", f"shortlist_probe_{pid}.json", "🔧 Debug: state after clicking Shortlist + My Shortlist page"),
-    ]
+async def run_test(bot: Bot, p, browser):
+    """Manual test: send N sample alerts for cars that are in stock right now. Changes nothing."""
+    items, ok = await fetch_all_stores(p, browser)
+    logging.info(f"TEST: {len(items)} in-stock cars found")
+    picked = items[:TEST_COUNT]
+    pool = VerifierPool(browser)
     try:
-        for key, name, caption in files:
-            if ev.get(key):
-                await bot.send_document(chat_id=TELEGRAM_CHAT_ID, document=io.BytesIO(ev[key].encode("utf-8")),
-                                        filename=name, caption=caption)
-        for key, name in (("listing_png", f"listing_{pid}.png"), ("shortlist_png", f"my_shortlist_{pid}.png")):
-            if ev.get(key):
-                await bot.send_document(chat_id=TELEGRAM_CHAT_ID, document=io.BytesIO(ev[key]), filename=name)
-    except Exception as e:
-        logging.warning(f"Could not send debug files: {e}")
+        statuses = await pool.verify_many(picked) if VERIFY else ["unknown"] * len(picked)
+    finally:
+        await pool.close()
+    for item, status in zip(picked, statuses):
+        await send_alert(bot, item, "test", status)
+        await asyncio.sleep(0.4)
+    if not picked:
+        await send_text(bot, "🧪 Test: the scan found no in-stock cars (or FirstCry blocked the bot). Check the run log.")
 
 
-async def monitor_stock():
-    t0 = time.monotonic()
-    bot = Bot(token=TELEGRAM_BOT_TOKEN)
-    init_db()
-    first_run = is_first_run()
-    test_count = _int_env("TEST_COUNT")
-    logging.info("Checking all platforms for Hot Wheels stock & new releases...")
+# --------------------------------------------------------------------------- the watcher
+async def nap(stop: asyncio.Event, seconds: float, t_end=None):
+    """Sleep, but wake up early for a stop signal and never sleep past the planned end of the run."""
+    if t_end:
+        seconds = min(seconds, t_end - time.monotonic())
+    if seconds <= 0:
+        return
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
 
-    async with launch_browser() as (p, browser):
-        items, ok_platforms = await fetch_all_stores(p, browser)
-        logging.info(f"Scanned OK: {sorted(ok_platforms) or 'none'} | in-stock items: {len(items)}")
 
-        seen = {pf: set() for pf in ok_platforms}
-        candidates = []
-        for item in items:
-            platform, prod_id, title = item.get("platform"), item.get("id"), item.get("title")
-            if not platform or not prod_id or not title:
-                continue
-            key = f"{platform}_{prod_id}"
-            item["key"] = key
-            seen.setdefault(platform, set()).add(key)
-            if check_item(key, platform, title, item.get("link", "")) and not first_run:
-                candidates.append(item)
+async def watch(bot: Bot, state, stop: asyncio.Event, t_end):
+    loop = asyncio.get_running_loop()
+    fails = cycles = alerts_total = 0
+    warned_blocked = False
+    last_fp, last_persist, last_beat = fingerprint(), time.monotonic(), time.monotonic()
 
-        for pf in ok_platforms:
-            mark_missing(pf, seen.get(pf, set()))
-
-        # Test mode: run the full alert + cart flow on the first N in-stock items without touching the DB.
-        test_keys = set()
-        if test_count:
-            have = {c["key"] for c in candidates}
-            extra = [i for i in items if i.get("key") and i["key"] not in have][:test_count]
-            test_keys = {i["key"] for i in extra}
-            candidates = extra + candidates
-            logging.info(f"TEST MODE: {len(extra)} existing item(s) added as candidates")
-
-        confirmed, alerts = [], 0
-        verifier = session = None
-        evidence_sent = cart_png_sent = False
-        try:
-            if candidates:
-                verifier = await Verifier.create(browser)
-                if any(c["platform"] == "FirstCry" for c in candidates):
-                    session = await CartSession.create(browser)
-
-            # ---------------- Phase 1: verify, check deliverability, then alert
-            gates_done = 0
-            for n, item in enumerate(candidates):
-                key, is_test = item["key"], item["key"] in test_keys
-                if n >= MAX_VERIFY:
-                    if not is_test:
-                        forget(key)          # retry on the next run
-                    continue
-                is_fc = item["platform"] == "FirstCry"
-                status = await verifier.status(item) if is_fc else "unknown"
-                logging.info(f"Candidate {item['title'][:50]} -> product page: {status}")
-                if status in ("out", "undeliverable"):
-                    if not is_test:
-                        mark_out(key)        # listing was wrong / not deliverable; alert on a real restock
-                    else:
-                        await send_text(bot, f"🧪 Test: skipped ({status}) {html.escape(item['title'][:70])}")
-                    continue
-
-                gate = None
-                if (session and is_fc and gates_done < GATE_MAX and time.monotonic() - t0 < RUN_BUDGET):
-                    gates_done += 1
-                    gate = await session.gate(item, min(time.monotonic() + GATE_BUDGET, t0 + HARD_STOP))
-                    logging.info(f"Gate {item['id']}: {gate.get('state')} ({gate.get('detail')})")
-                    if gate.get("evidence") and not evidence_sent:
-                        await send_evidence(bot, item, {"evidence": gate["evidence"]})
-                        evidence_sent = True
-                    if gate["state"] in ("undeliverable", "oos"):
-                        if not is_test:
-                            mark_out(key)
-                        else:
-                            await send_text(bot, f"🧪 Test: skipped, FirstCry shows it as {gate['state']} "
-                                                 f"(pincode {gate.get('pincode') or '?'}): {html.escape(item['title'][:70])}")
-                        continue
-
-                if await send_stock_alert(bot, item, status, gate):
-                    alerts += 1
-                    confirmed.append(item)
-                elif not is_test:
-                    forget(key)              # alert failed: retry next run
-                await asyncio.sleep(1)
-
-            # ---------------- Phase 2: add to cart (after all alerts are out)
-            fc_items = [i for i in confirmed if i["platform"] == "FirstCry"]
-            if session:
-                for item in fc_items[:MAX_CART_ITEMS]:
-                    if time.monotonic() - t0 > RUN_BUDGET:
-                        await send_text(bot, f"⏱️ Ran out of run time before reaching this car (add it manually): "
-                                             f"{html.escape(item['title'][:70])}")
-                        continue
-                    deadline = min(time.monotonic() + CART_ITEM_BUDGET, t0 + HARD_STOP)
-                    res = await session.add(item, deadline)
-                    logging.info(f"Cart result for {item['id']}: {res}")
-                    await send_cart_result(bot, item, res)
-                    if res.get("cart_png") and not cart_png_sent:
-                        try:
-                            await bot.send_photo(chat_id=TELEGRAM_CHAT_ID, photo=io.BytesIO(res["cart_png"]),
-                                                 caption="📸 The cart page as the bot sees it")
-                        except Exception as e:
-                            logging.warning(f"Could not send cart screenshot: {e}")
-                        cart_png_sent = True
-                    if res["status"] == "failed" and res.get("evidence") and not evidence_sent:
-                        await send_evidence(bot, item, res)
-                        evidence_sent = True
-            if len(fc_items) > MAX_CART_ITEMS:
-                await send_text(bot, f"ℹ️ {len(fc_items) - MAX_CART_ITEMS} more car(s) alerted without a cart attempt "
-                                     f"(limit {MAX_CART_ITEMS} per run).")
-        finally:
-            for closer in (verifier, session):
-                if closer:
+    while not stop.is_set() and not (t_end and time.monotonic() >= t_end):
+        restart = False
+        async with launch_browser() as (p, browser):
+            await fc_reset()
+            pool = VerifierPool(browser)
+            try:
+                while not restart:
+                    if stop.is_set() or (t_end and time.monotonic() >= t_end):
+                        return
+                    t0 = time.monotonic()
                     try:
-                        await asyncio.wait_for(closer.close(), timeout=10)
-                    except Exception:
-                        pass
+                        items, ok = await asyncio.wait_for(fetch_all_stores(p, browser), timeout=SCAN_TIMEOUT)
+                    except Exception as e:
+                        logging.warning(f"scan failed: {type(e).__name__}: {e}")
+                        items, ok = [], set()
 
-    if first_run and items:
-        mark_seeded()
-        await send_text(bot, f"✅ Hot Wheels bot is live. Tracking {len(items)} in-stock items right now. "
-                             f"You'll be alerted on new drops and restocks, and I'll try to add them to your cart.")
-    logging.info(f"Done in {time.monotonic() - t0:.0f}s. Alerts sent: {alerts}")
+                    if not ok:
+                        fails += 1
+                        logging.warning(f"scan #{cycles + 1} unusable (failure {fails} in a row)")
+                        if fails >= 10 and not warned_blocked:
+                            warned_blocked = True
+                            await send_text(bot, "⚠️ I can't read FirstCry right now (blocked, or the page changed). "
+                                                 "Still retrying with longer pauses; you'll get a message when it works again.")
+                        if fails % 3 == 0:
+                            restart = True                 # fresh browser
+                        else:
+                            await nap(stop, min(300, 10 * 2 ** min(fails, 5)), t_end)
+                        continue
+
+                    if warned_blocked:
+                        warned_blocked = False
+                        await send_text(bot, "✅ FirstCry is readable again. Back to normal.")
+                    fails = 0
+                    sent = await process(bot, pool, items, ok, state)
+                    cycles += 1
+                    alerts_total += sent
+                    logging.info(f"scan #{cycles} ok in {time.monotonic() - t0:.1f}s | in stock {len(items)} | alerts {sent}")
+
+                    now = time.monotonic()
+                    if PERSIST_EVERY_MIN and now - last_persist >= PERSIST_EVERY_MIN * 60:
+                        last_persist = now
+                        fp = fingerprint()
+                        if fp != last_fp and await loop.run_in_executor(None, persist_db):
+                            last_fp = fp
+                    if HEARTBEAT_HOURS and now - last_beat >= HEARTBEAT_HOURS * 3600:
+                        last_beat = now
+                        await send_text(bot, f"💓 Still watching FirstCry. {cycles} scans so far, {alerts_total} alerts sent.")
+                    await nap(stop, PAUSE_SECONDS, t_end)
+            finally:
+                await pool.close()
+                await fc_reset()
 
 
-def _watchdog():
-    logging.error(f"❌ Watchdog: run exceeded {WATCHDOG}s, forcing exit so the database can still be saved.")
+async def main():
+    init_db()
+    bot = Bot(token=TELEGRAM_BOT_TOKEN)
+
+    if TEST_COUNT:
+        async with launch_browser() as (p, browser):
+            await run_test(bot, p, browser)
+        return
+
+    state = SimpleNamespace(first_run=is_first_run())
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)        # a cancelled job stops cleanly and the database still gets saved
+        except (NotImplementedError, RuntimeError):
+            pass
+    t_end = time.monotonic() + MAX_RUNTIME_MIN * 60 if MAX_RUNTIME_MIN else None
+    if NOTIFY_START:
+        await send_text(bot, "👀 Watcher started.")
+    logging.info(f"Watcher started. Runs for {MAX_RUNTIME_MIN or 'unlimited'} min, pause {PAUSE_SECONDS}s between scans.")
+
+    launch_failures = 0
+    while not stop.is_set() and not (t_end and time.monotonic() >= t_end):
+        try:
+            await watch(bot, state, stop, t_end)
+            break
+        except Exception as e:
+            launch_failures += 1
+            logging.error(f"watcher crashed ({launch_failures}): {type(e).__name__}: {e}")
+            if launch_failures >= 5:
+                await send_text(bot, f"⚠️ The watcher stopped after repeated errors: {html.escape(str(e)[:200])}. "
+                                     f"It will be restarted by the next trigger.")
+                break
+            await nap(stop, 20, t_end)
+    persist_db()                                          # final save (GitHub only)
+    logging.info("Watcher finished.")
+
+
+def _force_exit():
+    logging.error("Watchdog: run overran its time limit, forcing exit so the workflow can finish cleanly.")
     os._exit(0)
 
 
@@ -271,12 +289,12 @@ if __name__ == "__main__":
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("⚠️ Telegram credentials missing from environment variables!")
         raise SystemExit(1)
-    timer = threading.Timer(WATCHDOG, _watchdog)
-    timer.daemon = True
-    timer.start()
-    try:
-        asyncio.run(asyncio.wait_for(monitor_stock(), timeout=540.0))
-    except asyncio.TimeoutError:
-        logging.error("❌ Execution timed out after 540 seconds and was aborted.")
-    finally:
-        timer.cancel()
+    if MAX_RUNTIME_MIN and not TEST_COUNT:
+        timer = threading.Timer(MAX_RUNTIME_MIN * 60 + 240, _force_exit)   # only if something hangs past the planned end
+        timer.daemon = True
+        timer.start()
+    elif TEST_COUNT:
+        timer = threading.Timer(300, _force_exit)
+        timer.daemon = True
+        timer.start()
+    asyncio.run(main())
