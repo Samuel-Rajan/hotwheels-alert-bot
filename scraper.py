@@ -15,6 +15,7 @@ from playwright.async_api import async_playwright
 # Config
 # ---------------------------------------------------------------------------
 LOCATION = {"latitude": 13.0827, "longitude": 80.2707}          # Chennai
+PINCODE_SET = bool(os.getenv("PINCODE"))                          # True only if you set the PINCODE secret
 PINCODE = os.getenv("PINCODE") or "600001"                      # set the PINCODE secret for your area
 
 # FirstCry only by default. The quick-commerce apps block GitHub's US IPs.
@@ -223,81 +224,190 @@ async def _set_pincode(page, name: str) -> bool:
         return False
 
 
-async def _load_all_fc(page, name: str, max_rounds: int = 60) -> int:
-    """Click 'Show More Products' / scroll until the number of products stops growing."""
-    last, stable = -1, 0
-    for _ in range(max_rounds):
-        cnt = await page.evaluate(FC_COUNT_JS)
-        if cnt == last:
-            stable += 1
-            if stable >= 3:
-                break
+async def read_pincode(page):
+    """The delivery pincode FirstCry shows in its header ("Select location 600007")."""
+    try:
+        txt = await page.evaluate("() => (document.body.innerText || '').slice(0, 900)")
+    except Exception:
+        return None
+    m = re.search(r"select location\s*(\d{6})", txt, re.I)
+    return m.group(1) if m else None
+
+
+async def ensure_pincode(page, name: str, force: bool = True):
+    """
+    Make FirstCry use PINCODE and return the pincode its header shows afterwards.
+    * A guest session has a pincode box on the page -> fill it.
+    * A logged-in session ALREADY has a saved location (no box) -> open the header's "Select location" picker first.
+    force=False only reads the current pincode (used when you did not set the PINCODE secret).
+    """
+    cur = await read_pincode(page)
+    if not force or cur == PINCODE:
+        return cur
+    changed = await _set_pincode(page, name)
+    if not changed:
+        try:
+            await page.get_by_text(re.compile(r"select location", re.I)).first.click(timeout=3000)
+            await page.wait_for_timeout(800)
+            changed = await _set_pincode(page, name)
+        except Exception as e:
+            logging.warning(f"[{name}] could not open the location picker: {e}")
+    if changed:
+        try:
+            await page.reload(wait_until="domcontentloaded")
+            try:
+                await page.wait_for_load_state("networkidle", timeout=4000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(1000)
+        except Exception:
+            pass
+    now = await read_pincode(page)
+    if now != PINCODE:
+        logging.warning(f"[{name}] wanted pincode {PINCODE} but FirstCry's header shows {now}")
+    else:
+        logging.info(f"[{name}] delivery pincode is set")
+    return now
+
+
+SHOW_MORE_RE = re.compile(r"^\s*show more products\s*$", re.I)
+TRACKER_HOSTS = ("google-analytics.com", "googletagmanager.com", "doubleclick.net", "facebook.net", "facebook.com/tr",
+                 "clarity.ms", "hotjar.com", "criteo.", "adservice.google")
+
+
+async def _block_junk(route):
+    """Skip fonts, media and trackers: nothing we read depends on them, and every request costs time."""
+    try:
+        req = route.request
+        if req.resource_type in ("font", "media") or any(h in req.url for h in TRACKER_HOSTS):
+            await route.abort()
         else:
-            stable, last = 0, cnt
+            await route.continue_()
+    except Exception:
+        pass
+
+
+async def _load_all_fc(page, name: str, max_rounds: int = 80) -> int:
+    """
+    Press 'Show More Products' until the list stops growing. Instead of sleeping a fixed time it waits only until the
+    product count actually goes up, so a fast FirstCry response means a fast scan.
+    """
+    cnt = await page.evaluate(FC_COUNT_JS)
+    idle = 0
+    for _ in range(max_rounds):
         clicked = False
         try:
-            more = page.get_by_text(re.compile(r"^\s*show more products\s*$", re.I)).first
+            more = page.get_by_text(SHOW_MORE_RE).first
             if await more.count() and await more.is_visible():
                 await more.scroll_into_view_if_needed(timeout=2000)
                 await more.click(timeout=3000)
                 clicked = True
+            else:
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         except Exception:
             pass
-        if not clicked:
-            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(1200)
-    logging.info(f"[{name}] Loaded {last} Hot Wheels products on page")
-    return last
+        try:
+            await page.wait_for_function(f"({FC_COUNT_JS})() > {cnt}", timeout=3000 if clicked else 1200)
+        except Exception:
+            pass
+        new_cnt = await page.evaluate(FC_COUNT_JS)
+        if new_cnt > cnt:
+            cnt, idle = new_cnt, 0
+        else:
+            idle += 1
+            if not clicked or idle >= 2:       # no 'Show more' button left, or it stopped responding: list is complete
+                break
+    logging.info(f"[{name}] Loaded {cnt} Hot Wheels products on page")
+    return cnt
+
+
+# A scan reuses one browser context between scans, so the pincode is set once instead of on every scan.
+_FC = {"ctx": None, "pin_tries": 0, "uses": 0}
+
+
+async def fc_reset():
+    ctx, _FC["ctx"] = _FC["ctx"], None
+    _FC["pin_tries"], _FC["uses"] = 0, 0
+    if ctx:
+        try:
+            await asyncio.wait_for(ctx.close(), timeout=10)
+        except Exception:
+            pass
+
+
+async def _fc_context(browser):
+    if _FC["ctx"] is None or _FC["uses"] >= 120:       # refresh now and then so a long run never accumulates junk
+        await fc_reset()
+        ctx = await browser.new_context(**DESKTOP_CTX)
+        await ctx.route("**/*", _block_junk)
+        _FC["ctx"] = ctx
+    _FC["uses"] += 1
+    return _FC["ctx"]
+
+
+async def _scan_fc_url(ctx, url: str, cfg: dict, name: str, idx: int):
+    """One listing page -> (parsed in-stock items, ok)."""
+    page = await ctx.new_page()
+    try:
+        logging.info(f"[{name}] Loading {url}")
+        await page.goto(url, timeout=30000, wait_until="domcontentloaded")
+        try:
+            await page.wait_for_selector("a[href*='/product-detail']", timeout=8000)
+        except Exception:
+            pass
+        if idx == 0 and _FC["pin_tries"] < 3:
+            _FC["pin_tries"] += 1
+            if await ensure_pincode(page, name, force=True) == PINCODE:
+                _FC["pin_tries"] = 99                  # done: the context keeps it
+        await _load_all_fc(page, name)
+        body = (await page.inner_text("body")).lower()
+        if len(body) < 300 or any(m in body for m in BLOCK_MARKERS):
+            logging.warning(f"[{name}] page {idx} looks blocked/empty (len={len(body)})")
+            await debug_dump(page, f"{name}_{idx}", force=True)
+            return [], False
+        raw_cards = await page.evaluate(FC_EXTRACT_JS)
+        parsed = [i for i in (parse_fc_card(r, cfg) for r in raw_cards) if i]
+        logging.info(f"[{name}] page {idx}: {len(raw_cards)} products, {len(parsed)} in stock")
+        await debug_dump(page, f"{name}_{idx}")
+        if not raw_cards and not any(m in body for m in NO_RESULT_MARKERS):
+            logging.warning(f"[{name}] page {idx}: 0 products and no 'no results' message -> scan failed")
+            await debug_dump(page, f"{name}_{idx}", force=True)
+            return parsed, False
+        return parsed, True
+    finally:
+        try:
+            await page.close()
+        except Exception:
+            pass
 
 
 async def _scrape_firstcry(browser, cfg: dict):
     name = cfg["name"]
-    ctx = await browser.new_context(**DESKTOP_CTX)
-    page = await ctx.new_page()
-    found, all_ok = {}, True
     try:
-        for idx, url in enumerate(cfg["urls"]):
-            logging.info(f"[{name}] Loading {url}")
-            await page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            try:
-                await page.wait_for_load_state("networkidle", timeout=12000)
-            except Exception:
-                pass
-
-            if idx == 0 and await _set_pincode(page, name):
-                await page.reload(wait_until="domcontentloaded")
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=10000)
-                except Exception:
-                    pass
-
-            await _load_all_fc(page, name)
-            body = (await page.inner_text("body")).lower()
-            if len(body) < 300 or any(m in body for m in BLOCK_MARKERS):
-                logging.warning(f"[{name}] page {idx} looks blocked/empty (len={len(body)})")
-                await debug_dump(page, f"{name}_{idx}", force=True)
-                all_ok = False
+        ctx = await _fc_context(browser)
+        results = await asyncio.gather(*[_scan_fc_url(ctx, u, cfg, name, i) for i, u in enumerate(cfg["urls"])],
+                                       return_exceptions=True)
+        found, all_ok = {}, True
+        for idx, r in enumerate(results):
+            if isinstance(r, Exception):
+                logging.warning(f"[{name}] scan error on page {idx}: {r}")
+                if idx == 0:
+                    all_ok = False
                 continue
-
-            raw_cards = await page.evaluate(FC_EXTRACT_JS)
-            parsed = [i for i in (parse_fc_card(r, cfg) for r in raw_cards) if i]
-            logging.info(f"[{name}] page {idx}: {len(raw_cards)} products, {len(parsed)} in stock")
-            await debug_dump(page, f"{name}_{idx}")
+            parsed, ok = r
+            if idx == 0:
+                all_ok &= ok                     # the main listing decides whether this scan can be trusted
+            elif not ok:
+                logging.info(f"[{name}] secondary page {idx} unusable this time; ignoring it")
             for it in parsed:
                 found.setdefault(it["id"], it)
-
-            if not raw_cards and not any(m in body for m in NO_RESULT_MARKERS):
-                logging.warning(f"[{name}] page {idx}: 0 products and no 'no results' message -> scan failed")
-                await debug_dump(page, f"{name}_{idx}", force=True)
-                all_ok = False
-
+        if not all_ok:
+            await fc_reset()                     # start the next scan from a clean context
         return name, list(found.values()), all_ok
     except Exception as e:
         logging.error(f"[{name}] Error: {e}")
-        await debug_dump(page, f"{name}_error", force=True)
+        await fc_reset()
         return name, [], False
-    finally:
-        await ctx.close()
 
 
 # ===========================================================================
